@@ -90,8 +90,22 @@ window.Forge = (() => {
     return w;
   }
 
+  // rgb (0..255) from hsl (hue degrees, sat/light 0..1).
+  function rgbOf(hue, sat, light) {
+    const c = (1 - Math.abs(2 * light - 1)) * sat;
+    const x = c * (1 - Math.abs(((hue / 60) % 2) - 1));
+    const m = light - c / 2;
+    const seg = [[c, x, 0], [x, c, 0], [0, c, x], [0, x, c], [x, 0, c], [c, 0, x]][Math.floor(hue / 60) % 6];
+    return [(seg[0] + m) * 255, (seg[1] + m) * 255, (seg[2] + m) * 255];
+  }
+
   // Apply one slip: read from `src` (the untouched painting), blend into
   // `dst` (the suspect being forged). Both are full-size ImageData.
+  // A slip may carry `also: [sub-slips]` chained on its own result (e.g.
+  // mirror an object, then repaint it) — still one finding, one ledger line.
+  // A hue slip may carry `set: degrees` to repaint claimed pixels to that
+  // exact hue (keeping their lightness, saturation boosted by `s`) instead
+  // of rotating — for objects whose stripes must land on one colour.
   function applySlip(dst, src, sl) {
     const out = dst.data, from = src.data;
     const x0 = Math.max(0, Math.floor(sl.x - sl.rx));
@@ -114,9 +128,14 @@ window.Forge = (() => {
           const R = from[i], G = from[i + 1], B = from[i + 2];
           alpha *= hueClaim(sl, R, G, B);
           if (alpha <= 0) continue;
-          nr = (matrix[0] * R + matrix[1] * G + matrix[2] * B) * bright;
-          ng = (matrix[3] * R + matrix[4] * G + matrix[5] * B) * bright;
-          nb = (matrix[6] * R + matrix[7] * G + matrix[8] * B) * bright;
+          if (sl.set != null) {
+            const [, sat, light] = hslOf(R / 255, G / 255, B / 255);
+            [nr, ng, nb] = rgbOf(sl.set, Math.min(1, Math.max(sat, .55) * (sl.s == null ? 1 : sl.s)), light * bright);
+          } else {
+            nr = (matrix[0] * R + matrix[1] * G + matrix[2] * B) * bright;
+            ng = (matrix[3] * R + matrix[4] * G + matrix[5] * B) * bright;
+            nb = (matrix[6] * R + matrix[7] * G + matrix[8] * B) * bright;
+          }
         } else {
           // copy slip: sample the patch around (sx, sy), mirrored if asked
           let ox = x - sl.x, oy = y - sl.y;
@@ -132,6 +151,10 @@ window.Forge = (() => {
         out[i + 1] = out[i + 1] * (1 - alpha) + ng * alpha;
         out[i + 2] = out[i + 2] * (1 - alpha) + nb * alpha;
       }
+    }
+    if (sl.also) {
+      const snapshot = { data: new Uint8ClampedArray(dst.data) };
+      sl.also.forEach(sub => applySlip(dst, snapshot, sub));
     }
   }
 

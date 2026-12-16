@@ -78,7 +78,7 @@ window.Forge = (() => {
       const [from, to] = sl.sel;
       if (!hueInBand(hue, from, to)) {
         const nearest = Math.min(hueDistance(hue, from), hueDistance(hue, to));
-        w = Math.max(0, 1 - nearest / 10); // 10 degrees of soft shoulder
+        w = Math.max(0, 1 - nearest / (sl.shoulder || 10)); // soft shoulder, degrees
       }
     }
     if (sl.smin) {
@@ -120,7 +120,7 @@ window.Forge = (() => {
         const ex = (x - sl.x) / sl.rx, ey = (y - sl.y) / sl.ry;
         const r = Math.sqrt(ex * ex + ey * ey);
         if (r >= 1) continue;
-        let alpha = 1 - ease(.62, 1, r);
+        let alpha = 1 - ease(sl.core || .62, 1, r);
         const i = (y * W + x) * 4;
         let nr, ng, nb;
 
@@ -130,15 +130,27 @@ window.Forge = (() => {
           if (alpha <= 0) continue;
           if (sl.set != null) {
             const [, sat, light] = hslOf(R / 255, G / 255, B / 255);
-            [nr, ng, nb] = rgbOf(sl.set, Math.min(1, Math.max(sat, .55) * (sl.s == null ? 1 : sl.s)), light * bright);
+            const targetSat = Math.min(sl.cap == null ? 1 : sl.cap, Math.max(sat, sl.floor == null ? .55 : sl.floor) * (sl.s == null ? 1 : sl.s));
+            [nr, ng, nb] = rgbOf(sl.set, targetSat, (sl.lcomp ? .5 + (light - .5) * sl.lcomp : light) * bright);
           } else {
             nr = (matrix[0] * R + matrix[1] * G + matrix[2] * B) * bright;
             ng = (matrix[3] * R + matrix[4] * G + matrix[5] * B) * bright;
             nb = (matrix[6] * R + matrix[7] * G + matrix[8] * B) * bright;
           }
+        } else if (sl.k === 'sphere' || sl.k === 'dent') {
+          // handled below the main loop (circular mask, own geometry)
+          continue;
         } else {
-          // copy slip: sample the patch around (sx, sy), mirrored if asked
-          let ox = x - sl.x, oy = y - sl.y;
+          // copy slip: sample the patch around (sx, sy), mirrored if asked.
+          // patch:[x,y,rx,ry] decouples the painted patch from the finding
+          // ellipse (x,y,rx,ry) when the finding area is bigger.
+          const pcx = sl.patch ? sl.patch[0] : sl.x, pcy = sl.patch ? sl.patch[1] : sl.y;
+          const prx = sl.patch ? sl.patch[2] : sl.rx, pry = sl.patch ? sl.patch[3] : sl.ry;
+          const pex = (x - pcx) / prx, pey = (y - pcy) / pry;
+          const pr = Math.sqrt(pex * pex + pey * pey);
+          if (pr >= 1) continue;
+          alpha = 1 - ease(sl.core || .62, 1, pr);
+          let ox = x - pcx, oy = y - pcy;
           if (sl.fh) ox = -ox;
           if (sl.fv) oy = -oy;
           const sx = Math.min(W - 1, Math.max(0, Math.round(sl.sx + ox)));
@@ -150,6 +162,65 @@ window.Forge = (() => {
         out[i] = out[i] * (1 - alpha) + nr * alpha;
         out[i + 1] = out[i + 1] * (1 - alpha) + ng * alpha;
         out[i + 2] = out[i + 2] * (1 - alpha) + nb * alpha;
+      }
+    }
+
+    // Sphere slips (globe): circular mask on the ball itself, feathered at
+    // the rim, with a horizontal band excluded where the stand ring crosses
+    // in front (band:[y0,y1], soft 8px edges) so nothing spills onto wood.
+    //   sphere - hue-rotate the parchment to blue-teal, keeping continents,
+    //            meridian lines and sphere shading (luminance preserved).
+    //   dent   - concave bowl: radial remap pulls features to the centre
+    //            and shading inverts (light from the left, so the right
+    //            inner wall brightens, centre falls into shadow).
+    if (sl.k === 'sphere' || sl.k === 'dent') {
+      const R = sl.r || sl.rx, RY = sl.ry || R, m = sl.k === 'sphere' ? recolourMatrix(sl.h || 0, sl.s == null ? 1 : sl.s) : null;
+      const bandW = y => {
+        if (!sl.band) return 1;
+        const [lo, hi] = sl.band;
+        if (y <= lo) return 1;
+        if (y < lo + 8) return 1 - ease(lo, lo + 8, y);
+        if (y <= hi - 8) return 0;
+        if (y < hi) return ease(hi - 8, hi, y);
+        return 1;
+      };
+      const sample = (fx, fy) => { // bilinear from src
+        const x0 = Math.floor(fx), y0 = Math.floor(fy), tx = fx - x0, ty = fy - y0;
+        const px = (xx, yy) => {
+          const j = (Math.min(H - 1, Math.max(0, yy)) * W + Math.min(W - 1, Math.max(0, xx))) * 4;
+          return [from[j], from[j + 1], from[j + 2]];
+        };
+        const c = [px(x0, y0), px(x0 + 1, y0), px(x0, y0 + 1), px(x0 + 1, y0 + 1)];
+        return [0, 1, 2].map(k => c[0][k] * (1 - tx) * (1 - ty) + c[1][k] * tx * (1 - ty) +
+          c[2][k] * (1 - tx) * ty + c[3][k] * tx * ty);
+      };
+      for (let y = Math.floor(sl.y - RY); y <= Math.ceil(sl.y + RY); y++) {
+        for (let x = Math.floor(sl.x - R); x <= Math.ceil(sl.x + R); x++) {
+          const dx = (x - sl.x) / R, dy = (y - sl.y) / RY;
+          const r = Math.sqrt(dx * dx + dy * dy);
+          if (r >= 1) continue;
+          let alpha = (1 - ease(.9, 1, r)) * bandW(y);
+          if (alpha <= 0) continue;
+          const i = (y * W + x) * 4;
+          let nr, ng, nb;
+          if (sl.k === 'sphere') {
+            const Rr = from[i], G = from[i + 1], B = from[i + 2];
+            alpha *= hueClaim(sl, Rr, G, B);
+            if (alpha <= 0) continue;
+            nr = (m[0] * Rr + m[1] * G + m[2] * B) * bright;
+            ng = (m[3] * Rr + m[4] * G + m[5] * B) * bright;
+            nb = (m[6] * Rr + m[7] * G + m[8] * B) * bright;
+          } else {
+            if (r === 0) continue;
+            const rs = Math.pow(r, sl.power || .56);
+            [nr, ng, nb] = sample(sl.x + dx / r * rs * R, sl.y + dy / r * rs * RY);
+            const f = 1 + (sl.shade || .6) * dx - (sl.depth || .42) * (1 - r * r) + (sl.rim || .4) * ease(.75, .97, r);
+            nr *= f * .96; ng *= f; nb *= f * 1.06;
+          }
+          out[i] = out[i] * (1 - alpha) + nr * alpha;
+          out[i + 1] = out[i + 1] * (1 - alpha) + ng * alpha;
+          out[i + 2] = out[i + 2] * (1 - alpha) + nb * alpha;
+        }
       }
     }
     if (sl.also) {
